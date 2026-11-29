@@ -300,6 +300,7 @@ def _read_with_browser(provider: str) -> dict:
 
 
 def _login(provider: str) -> dict:
+    """Open a real Chrome window on the private profile (no automation flags)."""
     wanted = target(provider)
     if not wanted:
         return {"state": "setup", "metrics": [], "reason": "Set the OpenDesign workspace selector first."}
@@ -312,27 +313,20 @@ def _login(provider: str) -> dict:
     except BlockingIOError:
         return {"state": "busy", "metrics": [], "reason": "The profile is busy."}
     try:
-        from playwright.sync_api import sync_playwright
-
-        with sync_playwright() as p:
-            context = p.chromium.launch_persistent_context(
-                str(profile), executable_path=chrome, headless=False, chromium_sandbox=True, timeout=15000,
-            )
-            try:
-                page = context.pages[0] if context.pages else context.new_page()
-                page.goto(wanted, wait_until="domcontentloaded", timeout=15000)
-                print("Sign in in this Chrome window, verify the billing page shows the intended account, "
-                      "then close the window to finish.", flush=True)
-                while context.pages:
-                    try:
-                        page.wait_for_timeout(500)
-                    except Exception:  # noqa: BLE001 - window closed by the user
-                        if context.pages:
-                            raise
-                        break
-                return {"state": "ok", "metrics": [], "reason": "Sign-in finished."}
-            finally:
-                context.close()
+        child = subprocess.Popen(
+            [chrome, f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
+             "--disable-features=Translate", wanted],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        print("Sign in in this Chrome window, verify the billing page shows the intended account, "
+              "then close the window to finish.", flush=True)
+        try:
+            child.wait()
+        except KeyboardInterrupt:
+            child.terminate()
+            child.wait(timeout=5)
+        return {"state": "ok", "metrics": [], "reason": "Sign-in window closed."}
     finally:
         os.close(lock)
 

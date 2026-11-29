@@ -85,7 +85,9 @@ their billing pages in a **private headless Chromium profile**, one per provider
 in a bounded child process. It never touches your everyday browser profile.
 
 One-time setup and sign-in (interactive; you type your own credentials on the
-provider's page — the plugin never sees them):
+provider's page — the plugin never sees them). The login command opens the system
+Chrome directly on the private profile, without automation flags, so a provider's
+bot check sees a normal browser:
 
 ```bash
 ./scripts/setup-browser-runtime.sh      # Playwright into an isolated runtime; uses system Chrome
