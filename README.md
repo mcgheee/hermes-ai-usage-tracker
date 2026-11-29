@@ -81,16 +81,19 @@ separate and are never added together. No admin key is requested.
 ### Browser-backed balances (OpenDesign, Honcho)
 
 These two only expose balances behind a signed-in web session. The plugin reads
-their billing pages in a **private headless Chromium profile**, one per provider,
+their billing pages in a **private headless browser profile**, one per provider,
 in a bounded child process. It never touches your everyday browser profile.
+Firefox is the default engine; sign-in opens the system Firefox directly (no
+automation flags) and headless reads use Playwright's Firefox build on the same
+profile. Set `AI_USAGE_TRACKER_BROWSER_ENGINE=chrome` to use Chrome instead.
 
 One-time setup and sign-in (interactive; you type your own credentials on the
 provider's page — the plugin never sees them). The login command opens the system
-Chrome directly on the private profile, without automation flags, so a provider's
+browser directly on the private profile, without automation flags, so a provider's
 bot check sees a normal browser:
 
 ```bash
-./scripts/setup-browser-runtime.sh      # Playwright into an isolated runtime; uses system Chrome
+./scripts/setup-browser-runtime.sh      # Playwright + Firefox build into an isolated runtime
 ./scripts/browser-login honcho          # sign in, verify the billing page, close the window
 ./scripts/browser-login opendesign
 ```
@@ -134,6 +137,8 @@ prompt or keystrokes; nothing is inferred. Requires `agy` signed in on this mach
 | Variable | Purpose |
 | --- | --- |
 | `AI_USAGE_TRACKER_BROWSER_PYTHON` | Interpreter with Playwright (defaults to the fork's runtime) |
+| `AI_USAGE_TRACKER_BROWSER_ENGINE` | `firefox` (default) or `chrome` |
+| `AI_USAGE_TRACKER_FIREFOX` | System Firefox binary (defaults to `/usr/bin/firefox`) |
 | `AI_USAGE_TRACKER_CHROME` | Chrome binary (defaults to `google-chrome-stable`) |
 | `AI_USAGE_TRACKER_OPENDESIGN_WORKSPACE` | OpenDesign workspace id |
 | `AI_USAGE_TRACKER_AGY_PROBE` | `0` disables the background Antigravity probe |
@@ -172,7 +177,7 @@ ai-usage-tracker/
 ├── dashboard/
 │   ├── manifest.json        # { "name": "ai-usage-tracker", "api": "plugin_api.py" }
 │   ├── plugin_api.py        # FastAPI router → /api/plugins/ai-usage-tracker/{usage,profiles,health}
-│   ├── browser_reader.py    # bounded private Chromium read + login CLI
+│   ├── browser_reader.py    # bounded private browser read + login CLI (Firefox/Chrome)
 │   ├── browser_monitor.py   # cached 15-minute background checks
 │   ├── browser_parser.js    # fail-closed DOM extraction (fixed labels only)
 │   ├── google_one_ai.py     # Antigravity snapshot reader + idle-CLI probe

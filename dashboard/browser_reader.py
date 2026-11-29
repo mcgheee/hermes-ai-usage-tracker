@@ -34,6 +34,8 @@ PROVIDERS = ("honcho", "opendesign")
 _LOGIN_PATHS = {"honcho": "/login", "opendesign": "/cloud/login"}
 _WORKSPACE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 _CHROME_CANDIDATES = ("/usr/bin/google-chrome-stable", "/usr/bin/google-chrome", "/usr/bin/chromium")
+_FIREFOX_CANDIDATES = ("/usr/bin/firefox", "/usr/sbin/firefox", "/snap/bin/firefox")
+_ENGINES = ("firefox", "chrome")
 _EMPTY = {"state": "unavailable", "metrics": [], "reason": None}
 _TIMEOUT_SECONDS = 45
 
@@ -96,6 +98,12 @@ def target(provider: str) -> str | None:
     return None
 
 
+def engine_name() -> str:
+    """Which browser engine the readers use. Firefox is the default here."""
+    value = os.environ.get("AI_USAGE_TRACKER_BROWSER_ENGINE", "").strip().lower()
+    return value if value in _ENGINES else "firefox"
+
+
 def chrome_binary() -> str | None:
     explicit = os.environ.get("AI_USAGE_TRACKER_CHROME", "").strip()
     if explicit and Path(explicit).is_file():
@@ -104,6 +112,20 @@ def chrome_binary() -> str | None:
         if Path(candidate).is_file():
             return candidate
     return None
+
+
+def firefox_binary() -> str | None:
+    explicit = os.environ.get("AI_USAGE_TRACKER_FIREFOX", "").strip()
+    if explicit and Path(explicit).is_file():
+        return explicit
+    for candidate in _FIREFOX_CANDIDATES:
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def browser_binary(engine: str | None = None) -> str | None:
+    return firefox_binary() if (engine or engine_name()) == "firefox" else chrome_binary()
 
 
 def runtime_python() -> str | None:
@@ -191,9 +213,12 @@ def _private_dir(path: Path) -> None:
         os.chmod(path, 0o700)  # a parent created by mkdir(parents=True) may be 0755
 
 
-def profile_dir(provider: str) -> Path:
+def profile_dir(provider: str, engine: str | None = None) -> Path:
     if provider not in PROVIDERS:
         raise ValueError("provider")
+    engine = engine or engine_name()
+    if engine not in _ENGINES:
+        raise ValueError("engine")
     base = state_base()
     repo = Path(__file__).resolve().parent.parent
     try:
@@ -203,8 +228,9 @@ def profile_dir(provider: str) -> Path:
         pass
     _private_dir(base.parent)
     _private_dir(base)
-    _private_dir(base / provider)
-    return base / provider
+    _private_dir(base / engine)
+    _private_dir(base / engine / provider)
+    return base / engine / provider
 
 
 def _lock(profile: Path):
@@ -263,10 +289,12 @@ def _read_with_browser(provider: str) -> dict:
             "reason": "Set AI_USAGE_TRACKER_OPENDESIGN_WORKSPACE (or AI_MONITOR_OPENDESIGN_WORKSPACE) "
                       "to the OpenDesign workspace id.",
         }
-    chrome = chrome_binary()
-    if not chrome:
-        return {"state": "setup", "metrics": [], "reason": "Google Chrome was not found on this machine."}
-    profile = profile_dir(provider)
+    engine = engine_name()
+    binary = browser_binary(engine)
+    if not binary:
+        return {"state": "setup", "metrics": [],
+                "reason": f"The {engine} browser was not found on this machine."}
+    profile = profile_dir(provider, engine)
     try:
         lock = _lock(profile)
     except BlockingIOError:
@@ -275,9 +303,16 @@ def _read_with_browser(provider: str) -> dict:
         from playwright.sync_api import sync_playwright
 
         with sync_playwright() as p:
-            context = p.chromium.launch_persistent_context(
-                str(profile), executable_path=chrome, headless=True, chromium_sandbox=True, timeout=15000,
-            )
+            if engine == "firefox":
+                # The system Firefox that the user signed in with is newer than
+                # Playwright's bundled build; allow it to open that profile.
+                context = p.firefox.launch_persistent_context(
+                    str(profile), headless=True, timeout=20000, args=["-allow-downgrade"],
+                )
+            else:
+                context = p.chromium.launch_persistent_context(
+                    str(profile), executable_path=binary, headless=True, chromium_sandbox=True, timeout=15000,
+                )
             try:
                 page = context.pages[0] if context.pages else context.new_page()
                 page.set_default_timeout(8000)
@@ -300,26 +335,31 @@ def _read_with_browser(provider: str) -> dict:
 
 
 def _login(provider: str) -> dict:
-    """Open a real Chrome window on the private profile (no automation flags)."""
+    """Open the system browser on the private profile (no automation flags)."""
     wanted = target(provider)
     if not wanted:
         return {"state": "setup", "metrics": [], "reason": "Set the OpenDesign workspace selector first."}
-    chrome = chrome_binary()
-    if not chrome:
-        return {"state": "setup", "metrics": [], "reason": "Google Chrome was not found on this machine."}
-    profile = profile_dir(provider)
+    engine = engine_name()
+    binary = browser_binary(engine)
+    if not binary:
+        return {"state": "setup", "metrics": [], "reason": f"The {engine} browser was not found on this machine."}
+    profile = profile_dir(provider, engine)
     try:
         lock = _lock(profile)
     except BlockingIOError:
         return {"state": "busy", "metrics": [], "reason": "The profile is busy."}
     try:
+        if engine == "firefox":
+            command = [binary, "--new-instance", "--profile", str(profile), wanted]
+        else:
+            command = [binary, f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
+                       "--disable-features=Translate", wanted]
         child = subprocess.Popen(
-            [chrome, f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
-             "--disable-features=Translate", wanted],
+            command,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-        print("Sign in in this Chrome window, verify the billing page shows the intended account, "
+        print(f"Sign in in this {engine} window, verify the billing page shows the intended account, "
               "then close the window to finish.", flush=True)
         try:
             child.wait()
@@ -351,7 +391,8 @@ def _child_env() -> dict[str, str]:
         "PATH", "HOME", "LANG", "LC_ALL", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
         "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
         "AI_USAGE_TRACKER_OPENDESIGN_WORKSPACE", "AI_MONITOR_OPENDESIGN_WORKSPACE",
-        "AI_USAGE_TRACKER_CHROME", "AI_USAGE_TRACKER_BROWSER_PYTHON",
+        "AI_USAGE_TRACKER_CHROME", "AI_USAGE_TRACKER_FIREFOX", "AI_USAGE_TRACKER_BROWSER_ENGINE",
+        "AI_USAGE_TRACKER_BROWSER_PYTHON",
     )
     return {key: os.environ[key] for key in keep if key in os.environ}
 

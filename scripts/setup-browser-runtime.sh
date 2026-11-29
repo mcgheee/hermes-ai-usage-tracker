@@ -13,6 +13,8 @@ mkdir -p "$(dirname "$runtime")"
 python3 -m venv "$runtime"
 "$runtime/bin/pip" install --disable-pip-version-check --quiet --upgrade pip
 "$runtime/bin/pip" install --disable-pip-version-check --quiet -r "$here/../requirements-browser.txt"
+# Headless reads use Playwright's Firefox build; login uses the system Firefox.
+"$runtime/bin/playwright" install firefox
 
 echo "Browser runtime ready: $runtime/bin/python"
 echo "Next: sign in once with $here/browser-login honcho (and opendesign)."

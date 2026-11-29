@@ -52,6 +52,21 @@ OPENDESIGN = """<!doctype html><html><body><main>
 <section data-card><span>Plus</span><span>This period ends on November 27, 2027.</span></section>
 </main></body></html>"""
 
+OPENDESIGN_LIVE = """<!doctype html><html><body><main>
+<section data-card><h2>Creditsⓘ</h2><div><strong>$20.10</strong><button>Top up</button></div>
+  <p>Auto top-up</p></section>
+<section data-card><div>Weekly limit<b>99% left</b><span>Resets in 5d 14h 17m</span></div>
+  <h3>Coding Plan</h3></section>
+<section data-card><span>Plus</span><span>This period ends on November 27, 2027.</span></section>
+</main></body></html>"""
+
+HONCHO_TOPUP = """<!doctype html><html><body><main>
+<section data-card><p>Credit balance</p><p>$6.87</p><span>usd</span></section>
+<section data-card><p>Credit details</p>
+  <div><button>$5</button><button>$10</button><button>$25</button><button>$50</button><button>$100</button></div>
+</section>
+</main></body></html>"""
+
 
 def _chrome():
     return browser_reader.chrome_binary()
@@ -93,6 +108,17 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(metrics["Remaining reset duration"], {"label": "Remaining reset duration", "value": "5d 15h 27m", "unit": ""})
         self.assertEqual(metrics["Plan"], {"label": "Plan", "value": "Plus", "unit": ""})
         self.assertEqual(metrics["End date"], {"label": "End date", "value": "November 27, 2027", "unit": ""})
+
+    def test_opendesign_live_markup_decorated_label_and_merged_weekly(self):
+        metrics = {m["label"]: m for m in self.parse(OPENDESIGN_LIVE, "opendesign")}
+        self.assertEqual(metrics["Credit balance"]["value"], "20.10")
+        self.assertEqual(metrics["Weekly quota remaining"]["value"], "99")
+        self.assertEqual(metrics["Remaining reset duration"]["value"], "5d 14h 17m")
+        self.assertEqual(metrics["Plan"]["value"], "Plus")
+
+    def test_honcho_topup_buttons_do_not_conflict_with_the_balance(self):
+        metrics = self.parse(HONCHO_TOPUP, "honcho")
+        self.assertEqual(metrics, [{"label": "Credit balance", "value": "6.87", "unit": "USD"}])
 
     def test_unknown_page_yields_nothing(self):
         self.assertEqual(self.parse(BALANCE.replace("CREDIT BALANCE", "BALANCE"), "honcho"), [])
