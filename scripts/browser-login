@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Opens a headed Chrome window on the private profile for one provider so the
+# user can sign in. Credentials are typed by the user into the provider's own
+# page; this script never handles them.
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+provider=${1:-}
+
+case "$provider" in
+  honcho|opendesign) ;;
+  *)
+    echo "Usage: $0 honcho|opendesign" >&2
+    exit 2
+    ;;
+esac
+
+runtime_python=${AI_USAGE_TRACKER_BROWSER_PYTHON:-${XDG_DATA_HOME:-$HOME/.local/share}/ai-usage-tracker/browser-runtime/bin/python}
+if [ ! -x "$runtime_python" ]; then
+  echo "Browser runtime missing. Run $here/setup-browser-runtime.sh first." >&2
+  exit 1
+fi
+
+exec "$runtime_python" -P "$here/../dashboard/browser_reader.py" login "$provider"

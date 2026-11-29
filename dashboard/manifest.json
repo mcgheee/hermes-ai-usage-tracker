@@ -1,8 +1,8 @@
 {
   "name": "ai-usage-tracker",
   "label": "AI Usage Tracker",
-  "description": "Live subscription-quota windows for every AI provider Hermes can route to, per profile",
+  "description": "Live subscription-quota windows and account balances (Venice, OpenDesign, Honcho, Google One AI) per profile",
   "icon": "Graph",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "api": "plugin_api.py"
 }

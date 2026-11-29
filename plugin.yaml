@@ -1,3 +1,3 @@
 name: ai-usage-tracker
-version: "1.0.2"
-description: Live subscription-quota windows for every AI provider Hermes can route to, per profile
+version: "1.1.0"
+description: Live subscription-quota windows and account balances (Venice, OpenDesign, Honcho, Google One AI) per profile

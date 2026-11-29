@@ -16,9 +16,12 @@ own. Secrets are resolved in-process and never serialized: the wire carries
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
+import re
 import sqlite3
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -32,6 +35,29 @@ from fastapi import APIRouter, HTTPException, Query
 
 log = logging.getLogger(__name__)
 router = APIRouter()
+
+_DASHBOARD_DIR = Path(__file__).resolve().parent
+
+
+def _local_module(name: str):
+    """Load a sibling module by path (the plugin API is loaded by file location)."""
+    key = f"hermes_ai_usage_tracker_{name}"
+    module = sys.modules.get(key)
+    if module is not None:
+        return module
+    spec = importlib.util.spec_from_file_location(key, _DASHBOARD_DIR / f"{name}.py")
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {name}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_BROWSER_MONITOR = _local_module("browser_monitor")
+_GOOGLE = _local_module("google_one_ai")
+_BROWSER = _BROWSER_MONITOR.BrowserMonitor()
+
 
 _CACHE_TTL_SECONDS = 60.0
 _PROBE_TIMEOUT = 12.0
@@ -60,11 +86,26 @@ _FALLBACK_LABELS = {
     "custom": "Custom endpoint",
 }
 
+# Account balances that are not Hermes routing providers but belong on the same
+# page: a REST balance (Venice) and two browser-only billing pages plus the
+# Google One AI quota that the Antigravity CLI exposes.
+_EXTRA_LABELS = {
+    "venice": "Venice.ai",
+    "open-design": "OpenDesign",
+    "honcho": "Honcho",
+    "google-one-ai": "Google One AI",
+}
+_EXTRA_IDS = frozenset(_EXTRA_LABELS)
+_BROWSER_PROVIDERS = frozenset({"honcho", "open-design"})
+_VENICE_BASES = frozenset({"https://api.venice.ai", "https://api.venice.ai/api/v1"})
+_VENICE_KEY_ENV = re.compile(r"(?:VENICE_API_KEY|HERMES_CUSTOM_API_VENICE_AI_[A-Z0-9_]+_API_KEY)\Z")
+
 # Providers whose subscription quota can be read live.
 _QUOTA_CAPABLE = frozenset({
     "anthropic", "openai-codex", "openrouter", "nous", "copilot",
     "opencode-go", "opencode-zen", "zai", "kimi-coding", "minimax", "deepseek",
-})
+}) | _EXTRA_IDS
+
 
 _ENV_HINTS = {
     "openrouter": "OPENROUTER_API_KEY",
@@ -180,10 +221,11 @@ def _provider_labels() -> dict[str, str]:
         from hermes_cli.models_catalog_static import _PROVIDER_LABELS  # type: ignore
 
         labels = {str(k): str(v) for k, v in dict(_PROVIDER_LABELS).items()}
+        labels.update(_EXTRA_LABELS)
         return labels or dict(_FALLBACK_LABELS)
     except Exception:  # noqa: BLE001
         log.debug("provider catalog unavailable, using fallback labels", exc_info=True)
-        return dict(_FALLBACK_LABELS)
+    return {**_FALLBACK_LABELS, **_EXTRA_LABELS}
 
 
 def _normalize_provider(raw: str) -> str:
@@ -601,6 +643,179 @@ def _probe_deepseek() -> dict[str, Any]:
             "fetched_at": datetime.now(timezone.utc).isoformat()}
 
 
+def _venice_key() -> Optional[str]:
+    """The profile's Venice inference key, resolved in-process (never serialized)."""
+    key = _runtime_key("venice")
+    if key:
+        return key
+    environment = str(os.environ.get("VENICE_API_KEY") or "").strip()
+    if environment:
+        return environment
+    try:
+        from hermes_cli.config import get_env_value_prefer_dotenv, load_config_readonly
+
+        for provider in load_config_readonly().get("custom_providers") or []:
+            if not isinstance(provider, dict):
+                continue
+            if str(provider.get("base_url") or "").rstrip("/") not in _VENICE_BASES:
+                continue
+            ref = provider.get("key_env")
+            if not isinstance(ref, str) or not _VENICE_KEY_ENV.fullmatch(ref):
+                continue
+            value = get_env_value_prefer_dotenv(ref)
+            if isinstance(value, str) and value.strip() and not value.startswith("op://"):
+                return value.strip()
+    except Exception:  # noqa: BLE001 - missing config is a normal state
+        log.debug("Venice config lookup failed", exc_info=True)
+    try:
+        from vaultknox import AutonomousSecretsStore
+
+        value = AutonomousSecretsStore().get("VENICE_API_KEY")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _money(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _probe_venice() -> dict[str, Any]:
+    key = _venice_key()
+    if not key:
+        return _unavailable(
+            "No Venice API key for this profile — set VENICE_API_KEY (or the configured Venice custom "
+            "provider) to read the account balance.",
+            source="venice_rate_limits",
+        )
+    try:
+        payload = _get_json("https://api.venice.ai/api/v1/api_keys/rate_limits",
+                            {"Authorization": f"Bearer {key}", "Accept": "application/json"})
+    except _ProbeAuthError as exc:  # noqa: BLE001
+        return _unavailable(f"Venice rejected the API key ({exc}).", source="venice_rate_limits")
+    except Exception as exc:  # noqa: BLE001
+        return _unavailable(f"Venice balance probe failed: {type(exc).__name__}: {exc}",
+                            source="venice_rate_limits")
+
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        data = payload
+    balances = data.get("balances")
+    if not isinstance(balances, dict):
+        balances = {}
+    details: list[str] = []
+    usd = _money(balances.get("USD"))
+    if usd is not None:
+        details.append(f"USD balance: ${usd:,.2f}")
+    diem = _money(balances.get("DIEM"))
+    if diem is not None:
+        details.append(f"DIEM remaining: {diem:g} DIEM")
+    bundled = _money(balances.get("BUNDLED_CREDITS"))
+    if bundled is not None:
+        details.append(f"Bundled credits: ${bundled:,.2f}")
+    access = data.get("accessPermitted")
+    if isinstance(access, bool):
+        details.append("Key access permitted: " + ("Yes" if access else "No"))
+    tier = data.get("apiTier")
+    if not isinstance(tier, dict):
+        tier = {}
+    if isinstance(tier.get("isCharged"), bool):
+        details.append("Pay per use: " + ("Yes" if tier["isCharged"] else "No"))
+    if not details:
+        return _unavailable("Venice returned no balance fields for this key.", source="venice_rate_limits")
+    return {"available": True, "source": "venice_rate_limits", "title": "Venice account balance", "plan": None,
+            "windows": [], "details": details, "unavailable_reason": None,
+            "fetched_at": datetime.now(timezone.utc).isoformat()}
+
+
+_BROWSER_STATE_TEXT = {
+    "login_required": "sign-in needed",
+    "busy": "check in progress",
+    "setup": "setup needed",
+    "unavailable": "unavailable",
+}
+
+
+def _local_time(iso: Any) -> Optional[str]:
+    if not isinstance(iso, str):
+        return None
+    try:
+        value = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return value.astimezone().strftime("%-d %b, %H:%M local")
+
+
+def _browser_quota(provider: str, row: dict[str, Any]) -> dict[str, Any]:
+    metrics = row.get("metrics") or []
+    details: list[str] = []
+    plan = None
+    reset_duration = None
+    weekly_remaining = None
+    for metric in metrics:
+        label, value, unit = metric.get("label"), metric.get("value"), metric.get("unit")
+        if label == "Credit balance":
+            details.append(f"Credit balance: ${value} USD" if unit == "USD" else f"Credit balance: {value} {unit}".strip())
+        elif label == "Weekly quota remaining":
+            try:
+                weekly_remaining = float(value)
+            except (TypeError, ValueError):
+                weekly_remaining = None
+        elif label == "Remaining reset duration":
+            reset_duration = value
+        elif label == "Plan":
+            plan = value
+        elif label == "End date":
+            details.append(f"Period ends: {value}")
+
+    windows = []
+    if weekly_remaining is not None:
+        windows.append(_window("Weekly", 100.0 - weekly_remaining, None,
+                               f"resets in {reset_duration}" if reset_duration else None))
+
+    state = row.get("state")
+    if state != "ok":
+        state_text = str(state or "unavailable")
+        text = _BROWSER_STATE_TEXT.get(state_text, state_text)
+        details.append(f"Latest check: {text}.")
+    if row.get("stale") and row.get("last_success"):
+        details.append(f"Last good reading: {_local_time(row['last_success'])}.")
+    title = "OpenDesign balance" if provider == "open-design" else "Honcho balance"
+    source = "opendesign_browser" if provider == "open-design" else "honcho_browser"
+    reason = row.get("reason")
+    if not metrics and state == "login_required":
+        command = "scripts/browser-login " + ("opendesign" if provider == "open-design" else "honcho")
+        reason = f"Sign-in needed — run {command} on the machine running Hermes, then Refresh."
+    if not metrics:
+        error = _unavailable(reason or "No balance has been read yet.", source=source)
+        error["title"] = title
+        return error
+    return {"available": True, "source": source, "title": title, "plan": plan,
+            "windows": windows, "details": details,
+            "unavailable_reason": None if state == "ok" else reason,
+            "fetched_at": row.get("last_success")}
+
+
+def _probe_browser(provider: str) -> dict[str, Any]:
+    _BROWSER.ensure_started()
+    monitor_id = "opendesign" if provider == "open-design" else provider
+    row = _BROWSER.snapshot(monitor_id)
+    if row.get("running") and not row.get("metrics"):
+        source = "opendesign_browser" if provider == "open-design" else "honcho_browser"
+        return _unavailable("Reading the billing page in the background — this can take up to a minute.",
+                            source=source)
+    return _browser_quota(provider, row)
+
+
+def _probe_google_one_ai() -> dict[str, Any]:
+    _GOOGLE.ensure_refreshing()
+    return _GOOGLE.quota()
+
+
 _PROBES: dict[str, Callable[[], dict[str, Any]]] = {
     "anthropic": lambda: _probe_standard("anthropic"),
     "openai-codex": lambda: _probe_standard("openai-codex"),
@@ -613,6 +828,10 @@ _PROBES: dict[str, Callable[[], dict[str, Any]]] = {
     "kimi-coding": _probe_kimi,
     "minimax": _probe_minimax,
     "deepseek": _probe_deepseek,
+    "venice": _probe_venice,
+    "honcho": lambda: _probe_browser("honcho"),
+    "open-design": lambda: _probe_browser("open-design"),
+    "google-one-ai": _probe_google_one_ai,
 }
 
 
@@ -644,6 +863,17 @@ def _configured_providers() -> set[str]:
         env_hint = _ENV_HINTS.get(provider)
         if env_hint and os.environ.get(env_hint):
             configured.add(provider)
+    # Account-level readers: Venice needs a key, the browser pages and the
+    # Antigravity snapshot do not depend on Hermes credentials.
+    for provider in _EXTRA_IDS:
+        if provider == "venice":
+            if _venice_key():
+                configured.add(provider)
+        elif provider == "google-one-ai":
+            if _GOOGLE.snapshot():
+                configured.add(provider)
+        else:
+            configured.add(provider)
     return configured
 
 
@@ -652,13 +882,20 @@ def _configured_providers() -> set[str]:
 # --------------------------------------------------------------------------
 
 
-def _build_payload(home: Optional[Path], profile_name: Optional[str]) -> dict[str, Any]:
+def _build_payload(home: Optional[Path], profile_name: Optional[str], refresh: bool = False) -> dict[str, Any]:
     started = time.time()
+    # Start the cached account readers lazily: no browser or CLI is launched
+    # until the page is actually opened. A manual refresh nudges them.
+    _BROWSER.ensure_started()
+    _GOOGLE.ensure_refreshing()
+    if refresh:
+        _BROWSER.trigger()
+        _GOOGLE.request_refresh()
     labels = _provider_labels()
     active, last_seen = _run_in_home(home, _active_providers)
     configured = _run_in_home(home, _configured_providers)
 
-    targets = sorted((active | configured) & _QUOTA_CAPABLE)
+    targets = sorted(((active | configured) & _QUOTA_CAPABLE) | _EXTRA_IDS)
     probes: dict[str, dict[str, Any]] = {}
     if targets:
         with ThreadPoolExecutor(max_workers=min(_MAX_WORKERS, len(targets))) as pool:
@@ -674,7 +911,8 @@ def _build_payload(home: Optional[Path], profile_name: Optional[str]) -> dict[st
                     log.debug("quota probe failed for %s", pid, exc_info=True)
                     probes[pid] = _unavailable(f"Probe failed: {type(exc).__name__}: {exc}")
 
-    names = sorted(active | configured, key=lambda pid: labels.get(pid, pid).lower())
+    names = sorted(active | configured | _EXTRA_IDS, key=lambda pid: (labels.get(pid) or pid).lower())
+
     providers = []
     for pid in names:
         quota = probes.get(pid) or _unavailable(
@@ -728,7 +966,7 @@ def get_usage(
             payload["cached"] = True
             payload["cache_age_seconds"] = round(now - entry["at"], 1)
             return payload
-    payload = _build_payload(home, resolved)
+    payload = _build_payload(home, resolved, refresh)
     payload["cached"] = False
     payload["cache_age_seconds"] = 0.0
     with _cache_lock:

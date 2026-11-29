@@ -105,12 +105,11 @@ function selectProfile(name) {
 
 // ---------------------------------------------------------------- formatters
 
-function fmtIst(iso) {
+function fmtLocal(iso) {
   if (!iso) return null
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return iso
-  return d.toLocaleString('en-IN', {
-    timeZone: 'Asia/Kolkata',
+  return d.toLocaleString(undefined, {
     day: '2-digit',
     month: 'short',
     hour: '2-digit',
@@ -129,7 +128,7 @@ function resetLabel(iso) {
   const hours = Math.floor((seconds % 86_400) / 3600)
   const minutes = Math.floor((seconds % 3600) / 60)
   const rel = days ? `in ${days}d ${hours}h` : hours ? `in ${hours}h ${minutes}m` : `in ${minutes}m`
-  return `resets ${rel} · ${fmtIst(iso)} IST`
+  return `resets ${rel} · ${fmtLocal(iso)}`
 }
 
 function pct(value) {
@@ -146,7 +145,9 @@ function toneFor(remaining) {
 
 function statusOf(provider) {
   if (provider.quota?.available) return { variant: 'success', label: 'live quota' }
-  if (provider.quota?.unavailable_reason) return { variant: 'muted', label: 'no quota' }
+  const reason = String(provider.quota?.unavailable_reason || '')
+  if (/sign[- ]in/i.test(reason)) return { variant: 'warn', label: 'sign-in needed' }
+  if (/background|check in progress/i.test(reason)) return { variant: 'muted', label: 'checking…' }
   return { variant: 'muted', label: 'unavailable' }
 }
 
@@ -259,11 +260,28 @@ function QuotaBar({ window }) {
   })
 }
 
+/** A balance field ("USD balance: $5.00") reads as a label/value row; free text stays muted. */
+function DetailRow({ text }) {
+  const separator = text.indexOf(': ')
+  if (separator <= 0) {
+    return jsx('div', { className: 'text-[0.6875rem] text-(--ui-text-quaternary)', children: text })
+  }
+  return jsxs('div', {
+    className: 'flex items-baseline justify-between gap-3 text-[0.6875rem]',
+    children: [
+      jsx('span', { className: 'shrink-0 text-(--ui-text-quaternary)', children: text.slice(0, separator) }),
+      jsx('span', {
+        className: 'text-right tabular-nums text-(--ui-text-secondary)',
+        children: text.slice(separator + 2)
+      })
+    ]
+  })
+}
+
 function ProviderCard({ provider, isHidden }) {
   const status = statusOf(provider)
   const windows = provider.quota?.windows || []
   const details = provider.quota?.details || []
-
   return jsxs('div', {
     className: cn(
       'flex flex-col gap-2 rounded-[5px] border border-(--ui-stroke-secondary) p-3',
@@ -300,9 +318,7 @@ function ProviderCard({ provider, isHidden }) {
       !provider.quota?.available && provider.quota?.unavailable_reason
         ? jsx('div', { className: 'text-[0.6875rem] text-(--ui-text-quaternary)', children: provider.quota.unavailable_reason })
         : null,
-      details.map((detail, index) =>
-        jsx('div', { className: 'text-[0.6875rem] text-(--ui-text-quaternary)', children: detail }, index)
-      )
+      details.map((detail, index) => jsx(DetailRow, { text: detail }, index))
     ]
   })
 }
@@ -426,7 +442,7 @@ function UsagePage() {
     hiddenCount: hiddenIds.length,
     showHidden,
     setShowHidden,
-    meta: data ? `fetched ${fmtIst(data.generated_at)} IST · probed in ${data.probe_seconds}s` : null
+    meta: data ? `fetched ${fmtLocal(data.generated_at)} · probed in ${data.probe_seconds}s` : null
   })
 
   // The header (profile picker + refresh) renders in EVERY state.
