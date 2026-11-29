@@ -3,6 +3,6 @@
   "label": "AI Usage Tracker",
   "description": "Live subscription-quota windows and account balances (Venice, OpenDesign, Honcho, Google One AI) per profile",
   "icon": "Graph",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "api": "plugin_api.py"
 }

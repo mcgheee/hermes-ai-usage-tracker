@@ -195,6 +195,20 @@ Endpoints: `GET /usage?profile=<name>&refresh=0|1`, `GET /profiles`, `GET /healt
 Responses are cached in-process for 60s per profile; `refresh=1` bypasses. Browser
 checks are cached separately and refreshed every 15 minutes.
 
+## Billing and usage links
+
+Every card with a known account page has a small **Usage** or **Billing** button:
+
+- **Usage** — providers whose card is a quota with resets (ChatGPT, Anthropic, GitHub
+  Copilot, OpenCode Go, Z.AI, Kimi, MiniMax, Google One AI, OpenDesign). It opens the
+  provider's own usage/reset page.
+- **Billing** — balance providers (Venice, Honcho, DeepSeek, OpenRouter, OpenCode Zen).
+  It opens the top-up/billing page.
+
+The plugin backend opens only fixed, allowlisted URLs (`POST /open-billing` takes a
+provider id, never a URL) in your normal browser, so your existing sign-in is used.
+Nothing is clicked, paid for or changed on your behalf — you do the top-up.
+
 ## Privacy
 
 - Read-only. Nothing is written except the plugin's own cache, the browser profiles

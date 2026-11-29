@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -99,6 +100,67 @@ _EXTRA_IDS = frozenset(_EXTRA_LABELS)
 _BROWSER_PROVIDERS = frozenset({"honcho", "open-design"})
 _VENICE_BASES = frozenset({"https://api.venice.ai", "https://api.venice.ai/api/v1"})
 _VENICE_KEY_ENV = re.compile(r"(?:VENICE_API_KEY|HERMES_CUSTOM_API_VENICE_AI_[A-Z0-9_]+_API_KEY)\Z")
+
+# Where a card's external action goes. Quota providers with resets get their
+# usage page; balance providers get their billing/top-up page.
+_USAGE_LINKS = {
+    "openai-codex": "https://chatgpt.com/#settings/Usage",
+    "anthropic": "https://console.anthropic.com/settings/usage",
+    "nous": "https://portal.nousresearch.com/usage",
+    "copilot": "https://github.com/settings/billing",
+    "opencode-go": "https://opencode.ai/zen",
+    "zai": "https://z.ai/manage-apikey/coding-plan/personal/my-plan",
+    "kimi-coding": "https://platform.moonshot.ai/console/usage",
+    "minimax": "https://platform.minimax.io/",
+    "google-one-ai": "https://one.google.com/",
+}
+_BILLING_LINKS = {
+    "openai-codex": "https://chatgpt.com/#settings/Billing",
+    "anthropic": "https://console.anthropic.com/settings/billing",
+    "nous": "https://portal.nousresearch.com/billing",
+    "openrouter": "https://openrouter.ai/settings/credits",
+    "copilot": "https://github.com/settings/billing",
+    "opencode-go": "https://opencode.ai/zen",
+    "opencode-zen": "https://opencode.ai/zen",
+    "zai": "https://z.ai/subscribe",
+    "kimi-coding": "https://platform.moonshot.ai/console/account",
+    "minimax": "https://platform.minimax.io/user-center/payment/balance",
+    "deepseek": "https://platform.deepseek.com/top_up",
+    "venice": "https://venice.ai/settings/api",
+    "honcho": "https://app.honcho.dev/billing",
+    "gemini": "https://aistudio.google.com/apikey",
+    "xai": "https://console.x.ai/",
+    "google-one-ai": "https://one.google.com/",
+}
+# Providers whose primary card is a quota with resets (usage page first).
+_USAGE_FIRST = frozenset({
+    "openai-codex", "anthropic", "nous", "copilot", "opencode-go", "zai",
+    "kimi-coding", "minimax", "google-one-ai", "open-design",
+})
+
+
+def _opendesign_url() -> Optional[str]:
+    try:
+        return _local_module("browser_reader").target("opendesign")
+    except Exception:  # noqa: BLE001 - a missing workspace is not an error here
+        return None
+
+
+def _link_for(provider: str, quota: Optional[dict[str, Any]] = None) -> tuple[Optional[str], Optional[str]]:
+    """``(url, kind)`` — usage for a provider with reset windows, else billing."""
+    if provider == "open-design":
+        url = _opendesign_url() or "https://open-design.ai/cloud/dashboard"
+        return url, "usage"
+    has_windows = bool(quota and quota.get("windows")) if quota is not None else provider in _USAGE_FIRST
+    order = ((_USAGE_LINKS, "usage"), (_BILLING_LINKS, "billing"))
+    if not has_windows:
+        order = tuple(reversed(order))
+    for links, kind in order:
+        url = links.get(provider)
+        if url:
+            return url, kind
+    return None, None
+
 
 # Providers whose subscription quota can be read live.
 _QUOTA_CAPABLE = frozenset({
@@ -923,6 +985,7 @@ def _build_payload(home: Optional[Path], profile_name: Optional[str], refresh: b
             else "Provider not in the Hermes catalog.",
             source="none",
         )
+        link_url, link_kind = _link_for(pid, quota)
         providers.append({
             "id": pid,
             "label": labels.get(pid, pid.replace("-", " ").title()),
@@ -930,6 +993,8 @@ def _build_payload(home: Optional[Path], profile_name: Optional[str], refresh: b
             "quota_capable": pid in _QUOTA_CAPABLE,
             "active": pid in active,
             "last_active_at": last_seen.get(pid),
+            "billing_url": link_url,
+            "link_kind": link_kind,
             "quota": quota,
         })
 
@@ -980,3 +1045,29 @@ def get_usage(
 @router.get("/health")
 def health() -> dict[str, Any]:
     return {"ok": True, "plugin": "ai-usage-tracker", "cached_profiles": sorted(_cache)}
+
+
+@router.post("/open-billing")
+def open_billing(payload: dict[str, Any]) -> dict[str, Any]:
+    """Open a provider's own usage or billing page in the user's browser.
+
+    Only the fixed links in ``_USAGE_LINKS``/``_BILLING_LINKS`` can be opened —
+    the request names a provider, never a URL — and nothing is clicked or paid
+    for on the user's behalf.
+    """
+    provider = str(payload.get("provider") or "").strip()
+    if not provider or provider not in _provider_labels():
+        raise HTTPException(status_code=404, detail="Unknown provider")
+    url, kind = _link_for(provider)
+    if not url:
+        raise HTTPException(status_code=404, detail="No billing page for this provider")
+    try:
+        subprocess.Popen(
+            ["xdg-open", url],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not open the browser: {exc}") from exc
+    log.info("opened %s page for %s", kind, provider)
+    return {"opened": True, "provider": provider, "kind": kind, "url": url}

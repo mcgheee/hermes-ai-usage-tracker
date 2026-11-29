@@ -111,5 +111,65 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(labels["venice"], "Venice.ai")
 
 
+QUOTA_WITH_RESET = {"windows": [{"label": "Session", "remaining_percent": 40, "reset_at": "2026-11-29T10:00:00+00:00"}]}
+QUOTA_NO_RESET = {"windows": []}
+
+
+class LinkTest(unittest.TestCase):
+    def test_quota_provider_links_to_usage(self):
+        url, kind = api._link_for("openai-codex", QUOTA_WITH_RESET)
+        self.assertEqual(kind, "usage")
+        self.assertIn("settings/Usage", url)
+
+    def test_balance_provider_links_to_top_up(self):
+        url, kind = api._link_for("deepseek", QUOTA_NO_RESET)
+        self.assertEqual(kind, "billing")
+        self.assertEqual(url, "https://platform.deepseek.com/top_up")
+
+    def test_nous_links_to_usage_when_it_reports_windows(self):
+        self.assertEqual(api._link_for("nous", QUOTA_WITH_RESET)[1], "usage")
+        self.assertEqual(api._link_for("nous", QUOTA_NO_RESET)[1], "billing")
+
+    def test_opendesign_uses_the_workspace_dashboard(self):
+        with patch.dict("os.environ", {"AI_USAGE_TRACKER_OPENDESIGN_WORKSPACE": "ws123"}):
+            url, kind = api._link_for("open-design")
+        self.assertEqual(kind, "usage")
+        self.assertIn("workspaceId=ws123", url)
+
+    def test_unknown_provider_has_no_link(self):
+        self.assertEqual(api._link_for("custom", QUOTA_NO_RESET), (None, None))
+
+
+class OpenBillingRouteTest(unittest.TestCase):
+    def setUp(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        app = FastAPI()
+        app.include_router(api.router)
+        self.client = TestClient(app)
+
+    def test_opens_an_allowlisted_page_without_a_browser(self):
+        with patch.object(api.subprocess, "Popen") as popen:
+            response = self.client.post("/open-billing", json={"provider": "venice"})
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertTrue(body["opened"])
+        self.assertEqual(body["url"], "https://venice.ai/settings/api")
+        self.assertEqual(popen.call_args.args[0][0], "xdg-open")
+
+    def test_rejects_an_unknown_provider(self):
+        with patch.object(api.subprocess, "Popen") as popen:
+            response = self.client.post("/open-billing", json={"provider": "not-a-provider"})
+        self.assertEqual(response.status_code, 404)
+        popen.assert_not_called()
+
+    def test_rejects_a_bare_url(self):
+        with patch.object(api.subprocess, "Popen") as popen:
+            response = self.client.post("/open-billing", json={"provider": "https://evil.example"})
+        self.assertEqual(response.status_code, 404)
+        popen.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

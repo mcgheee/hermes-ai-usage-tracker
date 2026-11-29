@@ -136,6 +136,33 @@ function pct(value) {
   return `${Math.round(Number(value))}%`
 }
 
+/**
+ * Open a provider's own usage/billing page in the user's browser. The desktop
+ * bridge is the preferred door; the plugin backend (fixed allowlist) is the
+ * fallback so this works even when the bridge is not exposed to the renderer.
+ */
+async function openProviderLink(provider) {
+  const url = provider?.billing_url
+  if (!url) return
+  haptic('tap')
+  const bridge = typeof window !== 'undefined' ? window.hermesDesktop : null
+  if (bridge?.openExternal) {
+    try {
+      await bridge.openExternal(url)
+      return
+    } catch {
+      /* fall through to the backend */
+    }
+  }
+  try {
+    const result = await rest('/open-billing', { method: 'POST', body: { provider: provider.id } })
+    if (result?.opened) return
+  } catch {
+    /* fall through to a normal browser tab */
+  }
+  if (typeof window !== 'undefined') window.open(url, '_blank', 'noopener,noreferrer')
+}
+
 function toneFor(remaining) {
   if (remaining === null || remaining === undefined) return 'muted'
   if (remaining <= 5) return 'bad'
@@ -300,6 +327,22 @@ function ProviderCard({ provider, isHidden }) {
             ? jsx('span', { className: 'text-[0.6875rem] text-(--ui-text-quaternary)', children: 'used recently' })
             : null,
           jsx('span', { className: 'flex-1' }),
+          provider.billing_url
+            ? jsxs('button', {
+                type: 'button',
+                title:
+                  provider.link_kind === 'usage'
+                    ? `Open ${provider.label} usage and resets in your browser`
+                    : `Open ${provider.label} billing and top-up in your browser`,
+                className:
+                  'inline-flex shrink-0 items-center gap-1 rounded-[3px] px-1.5 py-0.5 text-[0.6875rem] text-(--ui-text-quaternary) hover:text-(--ui-text-secondary)',
+                onClick: () => void openProviderLink(provider),
+                children: [
+                  jsx(Codicon, { name: 'link-external' }),
+                  jsx('span', { children: provider.link_kind === 'usage' ? 'Usage' : 'Billing' })
+                ]
+              })
+            : null,
           jsx('button', {
             type: 'button',
             title: isHidden ? 'Show this provider again' : 'Hide this provider',
