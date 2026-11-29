@@ -803,11 +803,14 @@ def _browser_quota(provider: str, row: dict[str, Any]) -> dict[str, Any]:
 def _probe_browser(provider: str) -> dict[str, Any]:
     _BROWSER.ensure_started()
     monitor_id = "opendesign" if provider == "open-design" else provider
+    title = "OpenDesign balance" if provider == "open-design" else "Honcho balance"
+    source = "opendesign_browser" if provider == "open-design" else "honcho_browser"
     row = _BROWSER.snapshot(monitor_id)
     if row.get("running") and not row.get("metrics"):
-        source = "opendesign_browser" if provider == "open-design" else "honcho_browser"
-        return _unavailable("Reading the billing page in the background — this can take up to a minute.",
-                            source=source)
+        error = _unavailable("Reading the billing page in the background — this can take up to a minute.",
+                             source=source)
+        error["title"] = title
+        return error
     return _browser_quota(provider, row)
 
 
