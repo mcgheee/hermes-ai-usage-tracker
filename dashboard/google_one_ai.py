@@ -163,6 +163,24 @@ def _write_cache(payload: dict[str, Any]) -> None:
 # --------------------------------------------------------------------------
 
 
+def _kill_marked(marker: str) -> None:
+    """Kill every process that inherited this probe's marker (agy may detach)."""
+    encoded = marker.encode("utf-8", "replace")
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        try:
+            environment = (entry / "environ").read_bytes()
+        except OSError:
+            continue
+        if encoded in environment:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+
+
 def _probe_once() -> bool:
     """Run an idle agy with a private status line; True when a snapshot landed."""
     agy = agy_binary()
@@ -170,6 +188,7 @@ def _probe_once() -> bool:
         return False
     if not _probe_lock.acquire(blocking=False):
         return False
+    marker = f"ai-usage-tracker-probe-{os.getpid()}-{time.time_ns()}"
     try:
         hook = str(Path(__file__).with_name("agy_hook.py"))
         settings = {
@@ -188,6 +207,7 @@ def _probe_once() -> bool:
             env = {k: v for k, v in os.environ.items()}
             env["TERM"] = "xterm-256color"
             env["AI_USAGE_TRACKER_AGY_CACHE"] = str(cache_path())
+            env["AI_USAGE_TRACKER_PROBE_ID"] = marker
             child = subprocess.Popen(
                 [agy, "--settings", json.dumps(settings)],
                 cwd=str(Path.home()), env=env, stdin=slave, stdout=slave, stderr=slave,
@@ -221,6 +241,7 @@ def _probe_once() -> bool:
                             stream.close()
             os.close(slave)
             os.close(master)
+            _kill_marked(marker)
     finally:
         _probe_lock.release()
 
