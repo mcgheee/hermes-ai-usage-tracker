@@ -408,9 +408,23 @@ def main(argv: list[str]) -> int:
         result = _child(argv[2], argv[1] == "login")
         if argv[1] == "read":
             print(json.dumps(result, separators=(",", ":"), sort_keys=True), flush=True)
+            return 0 if result["state"] == "ok" else 1
+        print(result.get("reason") or "Done.", flush=True)
+        if result["state"] != "ok":
+            return 1
+        # A closed window is not proof of a session — verify before claiming success.
+        check = _read_with_browser(argv[2])
+        if check["state"] == "login_required":
+            print("Still signed out: the provider did not keep a session in this profile. "
+                  "Run the login again and finish the provider's sign-in before closing the window.",
+                  file=sys.stderr, flush=True)
+            return 1
+        if check["state"] == "ok":
+            print("Session verified: the billing page loaded.", flush=True)
         else:
-            print(result.get("reason") or "Done.", flush=True)
-        return 0 if result["state"] == "ok" else 1
+            print(f"Session kept, but the billing page reported: {check['state']} "
+                  f"({check.get('reason') or 'no detail'}).", file=sys.stderr, flush=True)
+        return 0
     print("Usage: python browser_reader.py read|login honcho|opendesign", file=sys.stderr)
     return 2
 
